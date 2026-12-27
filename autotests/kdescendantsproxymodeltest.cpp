@@ -283,6 +283,7 @@ private Q_SLOTS:
     void testResetCollapsedModelContent();
     void testInsertInCollapsedModel();
     void testRemoveInCollapsedModel();
+    void testRemoveCollapsedParent();
     void testMoveInsideCollapsed();
     void testExpandInsideCollapsed();
     void testEmptyModel();
@@ -638,6 +639,30 @@ void tst_KDescendantProxyModel::testRemoveInCollapsedModel()
     idx = model1->index(1, 0);
     proxy.expandSourceIndex(idx);
     QCOMPARE(proxy.rowCount(), 4);
+}
+
+void tst_KDescendantProxyModel::testRemoveCollapsedParent()
+{
+    auto model = createTree("Model");
+    KDescendantsProxyModel proxy;
+    proxy.setExpandsByDefault(false);
+    proxy.setSourceModel(model.get());
+    QCOMPARE(proxy.rowCount(), 2);
+
+    QSignalSpy removeSpy(&proxy, &QAbstractItemModel::rowsRemoved);
+
+    // The last row is collapsed but has children
+    QVERIFY(model->hasChildren(model->index(1, 0)));
+    model->removeRow(1);
+
+    QCOMPARE(removeSpy.count(), 1);
+    QCOMPARE(removeSpy.first().at(1).toInt(), 1);
+    QCOMPARE(removeSpy.first().at(2).toInt(), 1);
+    QCOMPARE(proxy.rowCount(), 1);
+    QCOMPARE(proxy.mapToSource(proxy.index(0, 0)), model->index(0, 0));
+
+    model->removeRow(0);
+    QCOMPARE(proxy.rowCount(), 0);
 }
 
 void tst_KDescendantProxyModel::testMoveInsideCollapsed()

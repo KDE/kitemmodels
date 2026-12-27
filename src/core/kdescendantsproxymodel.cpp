@@ -40,6 +40,7 @@ class KDescendantsProxyModelPrivate
     void synchronousMappingRefresh();
 
     void updateInternalIndexes(int start, int offset);
+    int mappedDescendantCount(const QModelIndex &sourceIndex) const;
 
     void resetInternalData();
 
@@ -926,7 +927,7 @@ void KDescendantsProxyModelPrivate::sourceRowsAboutToBeRemoved(const QModelIndex
 
     static const int column = 0;
     QModelIndex idx = q->sourceModel()->index(end, column, parent);
-    while (q->sourceModel()->hasChildren(idx) && q->sourceModel()->rowCount(idx) > 0) {
+    while (q->isSourceIndexExpanded(idx) && q->sourceModel()->hasChildren(idx) && q->sourceModel()->rowCount(idx) > 0) {
         idx = q->sourceModel()->index(q->sourceModel()->rowCount(idx) - 1, column, idx);
     }
     const int proxyEnd = q->mapFromSource(idx).row();
@@ -941,20 +942,21 @@ void KDescendantsProxyModelPrivate::sourceRowsAboutToBeRemoved(const QModelIndex
     q->beginRemoveRows(QModelIndex(), proxyStart, proxyEnd);
 }
 
-static QModelIndex getFirstDeepest(QAbstractItemModel *model, const QModelIndex &parent, int *count)
+int KDescendantsProxyModelPrivate::mappedDescendantCount(const QModelIndex &sourceIndex) const
 {
-    static const int column = 0;
-    Q_ASSERT(model->hasChildren(parent));
-    Q_ASSERT(model->rowCount(parent) > 0);
-    for (int row = 0; row < model->rowCount(parent); ++row) {
-        (*count)++;
-        const QModelIndex child = model->index(row, column, parent);
-        Q_ASSERT(child.isValid());
-        if (model->hasChildren(child)) {
-            return getFirstDeepest(model, child, count);
-        }
+    Q_Q(const KDescendantsProxyModel);
+
+    const int rowCount = q->sourceModel()->rowCount(sourceIndex);
+    // Children which are collapsed or still pending don't have rows in the proxy
+    if (rowCount == 0 || !q->isSourceIndexExpanded(sourceIndex) || !m_mapping.leftContains(q->sourceModel()->index(rowCount - 1, 0, sourceIndex))) {
+        return 0;
     }
-    return model->index(model->rowCount(parent) - 1, column, parent);
+
+    int count = rowCount;
+    for (int row = 0; row < rowCount; ++row) {
+        count += mappedDescendantCount(q->sourceModel()->index(row, 0, sourceIndex));
+    }
+    return count;
 }
 
 void KDescendantsProxyModelPrivate::sourceRowsRemoved(const QModelIndex &parent, int start, int end)
@@ -1013,130 +1015,17 @@ void KDescendantsProxyModelPrivate::sourceRowsRemoved(const QModelIndex &parent,
     const QModelIndex newEnd = q->sourceModel()->index(rowCount - 1, column, parent);
     Q_ASSERT(newEnd.isValid());
 
-    if (m_mapping.isEmpty()) {
-        m_mapping.insert(newEnd, newEnd.row());
-        q->endRemoveRows();
-        if (start > 0) {
-            notifyhasSiblings(q->sourceModel()->index(start - 1, 0, parent));
-        }
-        return;
-    }
-    if (q->sourceModel()->hasChildren(newEnd)) {
-        int count = 0;
-        const QModelIndex firstDeepest = getFirstDeepest(q->sourceModel(), newEnd, &count);
-        Q_ASSERT(firstDeepest.isValid());
-        const int firstDeepestProxy = m_mapping.leftToRight(firstDeepest);
-
-        m_mapping.insert(newEnd, firstDeepestProxy - count);
-        q->endRemoveRows();
-        if (start > 0) {
-            notifyhasSiblings(q->sourceModel()->index(start - 1, 0, parent));
-        }
-        return;
-    }
-    Mapping::right_iterator lowerBound = m_mapping.rightLowerBound(proxyStart);
-    if (lowerBound == m_mapping.rightEnd()) {
-        int proxyRow = std::prev(lowerBound).key();
-
-        for (int row = newEnd.row(); row >= 0; --row) {
-            const QModelIndex newEndSibling = q->sourceModel()->index(row, column, parent);
-            if (!q->sourceModel()->hasChildren(newEndSibling)) {
-                ++proxyRow;
-            } else {
-                break;
-            }
-        }
-        m_mapping.insert(newEnd, proxyRow);
-        q->endRemoveRows();
-        if (start > 0) {
-            notifyhasSiblings(q->sourceModel()->index(start - 1, 0, parent));
-        }
-        return;
-    } else if (lowerBound == m_mapping.rightBegin()) {
-        int proxyRow = rowCount - 1;
-        QModelIndex trackedParent = parent;
-        while (trackedParent.isValid()) {
-            proxyRow += (trackedParent.row() + 1);
-            trackedParent = trackedParent.parent();
-        }
-        m_mapping.insert(newEnd, proxyRow);
-        q->endRemoveRows();
-        if (start > 0) {
-            notifyhasSiblings(q->sourceModel()->index(start - 1, 0, parent));
-        }
-        return;
-    }
-    const Mapping::right_iterator boundAbove = std::prev(lowerBound);
-
-    QList<QModelIndex> targetParents;
-    targetParents.push_back(parent);
-    {
-        QModelIndex target = parent;
-        int count = 0;
-        while (target.isValid()) {
-            if (target == boundAbove.value()) {
-                m_mapping.insert(newEnd, count + boundAbove.key() + newEnd.row() + 1);
-                q->endRemoveRows();
-                if (start > 0) {
-                    notifyhasSiblings(q->sourceModel()->index(start - 1, 0, parent));
-                }
-                return;
-            }
-            count += (target.row() + 1);
-            target = target.parent();
-            if (target.isValid()) {
-                targetParents.push_back(target);
-            }
-        }
-    }
-
-    QModelIndex boundParent = boundAbove.value().parent();
-    QModelIndex prevParent = boundParent;
-    Q_ASSERT(boundParent.isValid());
-    while (boundParent.isValid()) {
-        prevParent = boundParent;
-        boundParent = boundParent.parent();
-
-        if (targetParents.contains(prevParent)) {
-            break;
-        }
-
-        if (!m_mapping.leftContains(prevParent)) {
-            break;
-        }
-
-        if (m_mapping.leftToRight(prevParent) > boundAbove.key()) {
-            break;
-        }
-    }
-
-    QModelIndex trackedParent = parent;
-
-    int proxyRow = boundAbove.key();
-
-    Q_ASSERT(prevParent.isValid());
-    proxyRow -= prevParent.row();
-    while (trackedParent != boundParent) {
-        proxyRow += (trackedParent.row() + 1);
-        trackedParent = trackedParent.parent();
-    }
-    m_mapping.insert(newEnd, proxyRow + newEnd.row());
+    // The removed rows directly followed newEnd and its visible descendants
+    m_mapping.insert(newEnd, proxyStart - 1 - mappedDescendantCount(newEnd));
     q->endRemoveRows();
 
     if (parent.isValid()) {
-        const QModelIndex oindex = q->mapFromSource(parent);
-        QList<int> rolesChanged({KDescendantsProxyModel::ExpandableRole});
+        const QModelIndex lastIndex = q->mapFromSource(newEnd);
+        Q_EMIT q->dataChanged(lastIndex, lastIndex, {KDescendantsProxyModel::ExpandedRole});
 
-        if (!q->sourceModel()->hasChildren(parent)) {
-            rolesChanged << KDescendantsProxyModel::ExpandedRole;
-        } else if (q->sourceModel()->rowCount(parent) <= start) {
-            const QModelIndex index = q->mapFromSource(q->sourceModel()->index(q->sourceModel()->rowCount(parent) - 1, 0, parent));
-            Q_EMIT q->dataChanged(index, index, {KDescendantsProxyModel::ExpandedRole});
-        }
-
-        Q_EMIT q->dataChanged(oindex, oindex, rolesChanged);
+        const QModelIndex index = q->mapFromSource(parent);
+        Q_EMIT q->dataChanged(index, index, {KDescendantsProxyModel::ExpandableRole});
     }
-
     if (start > 0) {
         notifyhasSiblings(q->sourceModel()->index(start - 1, 0, parent));
     }
